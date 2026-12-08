@@ -5,6 +5,7 @@
 Everything goes through `InterposerService`:
 
 - **Injection** - Launch processes with `ProcessStartInfo` or inject into running `Process` instances, with optional runtime overrides for username, computer name, FastDL URL, a config overlay and a per-game base directory.
+- **Launch Hooks** - Run your own code on a game while it is still suspended, after the Interposer is in and before the game runs, and load libraries of your own into it.
 - **Plugin API** - Logging, config, virtual registry, and rich presence (in-process only).
 - **Hook Events** - Subscribe to file, registry, DNS, network, and identity events (in-process only).
 - **Network Relay** - Put a game on a virtual LAN through a LANCommander relay server, and drive it from the launcher while it runs.
@@ -52,6 +53,36 @@ InterposerService.LibraryDirectory = Path.Combine(AppContext.BaseDirectory, "Lib
 ```
 
 A library project whose host deploys the binaries itself can set `InterposerCopyNativeBinaries` to `false`, so its own copies do not flow into the host's output.
+
+## Launch Hooks
+
+`Start` and `StartWithProxy` create the game suspended. Launch hooks run at that point, after the Interposer is in place and before the game runs any of its own code. Use them for anything that must be ready before the game starts:
+
+- load your own library, such as an overlay that has to hook device creation, or a patch that has to see the game's first file read;
+- attach a debugger or profiler;
+- record the process ID before anything can race it.
+
+```csharp
+interposer.LaunchHooks.Add(async (process, cancellationToken) =>
+{
+    // Loaded with a remote LoadLibraryW after the Interposer. A library of the other
+    // architecture than the launcher goes through that architecture's injector.
+    var overlay = process.Is64Bit ? @"Overlay\x64\overlay.dll" : @"Overlay\x86\overlay.dll";
+    process.InjectLibrary(overlay);
+
+    // Or hand the process to something that injects its own way
+    await myOverlay.AttachAsync(process.ProcessId, cancellationToken);
+});
+
+Process game = await interposer.StartAsync(startInfo, cancellationToken: cancellationToken);
+```
+
+- **Order.** Hooks run one at a time, in the order they were added. The game is resumed once they have all returned.
+- **Failure.** A hook that throws fails the launch: the game is terminated and the start throws `InjectionException`, with the hook's exception as the inner exception. Cancelling the token has the same effect, except that the start throws `OperationCanceledException`. A hook whose work is optional should catch its own failures and bound its own waits, because the game stays frozen until the hook returns.
+- **What a hook gets.** `SuspendedProcess` gives the process ID, executable path, start info, architecture, whether the Interposer is already loaded, and the process handle. `InterposerLoaded` is false for `StartWithProxy`, because a proxy DLL loads with the game's imports once the game resumes.
+- **Lifetime.** The handle and `InjectLibrary` work only while the hooks run; after that they throw. Open the process by ID for anything that outlives the hook.
+- **`Start` vs `StartAsync`.** Prefer `StartAsync` and `StartWithProxyAsync` when you add hooks. The synchronous forms run the hooks on the thread pool and block until they finish.
+- **`Inject`.** Hooks do not run when you inject into a process that is already running.
 
 ## Plugin API (in-process)
 

@@ -352,6 +352,19 @@ namespace LANCommander.Interposer
         /// </summary>
         public string? BaseDirectory { get; set; }
 
+        /// <summary>
+        /// Hooks to run on every process this instance starts -- through
+        /// <see cref="Start(ProcessStartInfo, string)"/>, <see cref="StartWithProxy"/> and their async
+        /// forms -- while it is still suspended: after the overrides, pipes and (for
+        /// <see cref="Start(ProcessStartInfo, string)"/>) the Interposer DLL are in place, before the
+        /// process runs any code of its own. They run one at a time, in order. See
+        /// <see cref="LaunchHook"/>.
+        /// <para>
+        /// Not run by <see cref="Inject(int, string)"/>, whose process is already running.
+        /// </para>
+        /// </summary>
+        public IList<LaunchHook> LaunchHooks { get; } = new List<LaunchHook>();
+
         // =================================================================
         // Events
         // =================================================================
@@ -512,9 +525,24 @@ namespace LANCommander.Interposer
         /// the DLL for the game's architecture is found next to the application.
         /// </param>
         /// <returns>The launched <see cref="Process"/> with the Interposer DLL loaded.</returns>
-        /// <exception cref="InjectionException">Thrown if the process cannot be created or injection fails.</exception>
+        /// <exception cref="InjectionException">Thrown if the process cannot be created, injection fails, or a launch hook fails.</exception>
         public Process Start(ProcessStartInfo startInfo, string dllPath = null)
-            => StartCore(startInfo, dllPath, inject: true);
+            => RunSynchronously(() => StartCoreAsync(startInfo, dllPath, inject: true, CancellationToken.None));
+
+        /// <summary>
+        /// <see cref="Start(ProcessStartInfo, string)"/>, awaiting the <see cref="LaunchHooks"/> rather
+        /// than blocking on them. Prefer it whenever hooks are added.
+        /// </summary>
+        /// <param name="startInfo">Describes the process to launch.</param>
+        /// <param name="dllPath">The Interposer DLL; see <see cref="Start(ProcessStartInfo, string)"/>.</param>
+        /// <param name="cancellationToken">
+        /// Passed to the launch hooks. Cancelled before the process is resumed, the process is
+        /// terminated and the start throws <see cref="OperationCanceledException"/>.
+        /// </param>
+        /// <returns>The launched <see cref="Process"/>, running, with the DLL loaded.</returns>
+        /// <exception cref="InjectionException">Thrown if the process cannot be created, injection fails, or a launch hook fails.</exception>
+        public Task<Process> StartAsync(ProcessStartInfo startInfo, string? dllPath = null, CancellationToken cancellationToken = default)
+            => StartCoreAsync(startInfo, dllPath, inject: true, cancellationToken);
 
         /// <summary>
         /// Launches a game that loads the Interposer itself, as a proxy DLL beside its
@@ -527,9 +555,29 @@ namespace LANCommander.Interposer
         /// </summary>
         /// <param name="startInfo">Describes the process to launch.</param>
         /// <returns>The launched <see cref="Process"/>.</returns>
-        /// <exception cref="InjectionException">Thrown if the process cannot be created.</exception>
+        /// <exception cref="InjectionException">Thrown if the process cannot be created, or a launch hook fails.</exception>
         public Process StartWithProxy(ProcessStartInfo startInfo)
-            => StartCore(startInfo, null, inject: false);
+            => RunSynchronously(() => StartCoreAsync(startInfo, null, inject: false, CancellationToken.None));
+
+        /// <summary>
+        /// <see cref="StartWithProxy"/>, awaiting the <see cref="LaunchHooks"/> rather than blocking
+        /// on them. The hooks run before the proxy DLL loads: <see cref="SuspendedProcess.InterposerLoaded"/>
+        /// is false.
+        /// </summary>
+        /// <param name="startInfo">Describes the process to launch.</param>
+        /// <param name="cancellationToken">See <see cref="StartAsync"/>.</param>
+        /// <returns>The launched <see cref="Process"/>.</returns>
+        /// <exception cref="InjectionException">Thrown if the process cannot be created, or a launch hook fails.</exception>
+        public Task<Process> StartWithProxyAsync(ProcessStartInfo startInfo, CancellationToken cancellationToken = default)
+            => StartCoreAsync(startInfo, null, inject: false, cancellationToken);
+
+        // Without hooks nothing is awaited and the start completes on this thread, as it always has.
+        // With them, off this thread: a hook's continuation may want a synchronization context this
+        // thread is blocking.
+        private Process RunSynchronously(Func<Task<Process>> start)
+            => LaunchHooks.Count == 0
+                ? start().GetAwaiter().GetResult()
+                : Task.Run(start).GetAwaiter().GetResult();
 
         /// <summary>
         /// True when the Interposer is deployed as a proxy DLL beside
@@ -621,10 +669,12 @@ namespace LANCommander.Interposer
             }
         }
 
-        private Process StartCore(ProcessStartInfo startInfo, string dllPath, bool inject)
+        private async Task<Process> StartCoreAsync(ProcessStartInfo startInfo, string? dllPath, bool inject, CancellationToken cancellationToken)
         {
             if (startInfo == null)
                 throw new ArgumentNullException(nameof(startInfo));
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             var exePath = Path.GetFullPath(startInfo.FileName);
 
@@ -705,6 +755,24 @@ namespace LANCommander.Interposer
                 if (binaries != null)
                     InjectInto(pi.hProcess, pi.dwProcessId, binaries);
 
+                // A copy, so a hook that adds or removes hooks changes the next launch, not this one
+                var hooks = LaunchHooks.ToArray();
+
+                if (hooks.Length > 0)
+                {
+                    var is64Bit = (binaries?.Architecture ?? GetProcessArchitecture(pi.hProcess)) == Architecture.X64;
+                    var suspended = new SuspendedProcess(pi.hProcess, (int)pi.dwProcessId, exePath, startInfo, is64Bit, interposerLoaded: binaries != null);
+
+                    try
+                    {
+                        await RunLaunchHooksAsync(hooks, suspended, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        suspended.Expire();
+                    }
+                }
+
                 NativeMethods.ResumeThread(pi.hThread);
 
                 return Process.GetProcessById((int)pi.dwProcessId);
@@ -718,6 +786,31 @@ namespace LANCommander.Interposer
             {
                 NativeMethods.CloseHandle(pi.hThread);
                 NativeMethods.CloseHandle(pi.hProcess);
+            }
+        }
+
+        private static async Task RunLaunchHooksAsync(LaunchHook[] hooks, SuspendedProcess process, CancellationToken cancellationToken)
+        {
+            foreach (var hook in hooks)
+            {
+                try
+                {
+                    await hook(process, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (InjectionException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    var name = hook.Method.DeclaringType != null ? $"{hook.Method.DeclaringType.Name}.{hook.Method.Name}" : hook.Method.Name;
+
+                    throw new InjectionException($"Launch hook {name} failed for PID {process.ProcessId}: {ex.Message}", ex);
+                }
             }
         }
 
@@ -1418,6 +1511,25 @@ namespace LANCommander.Interposer
                 InjectDll(hProcess, binaries.DllPath);
             else
                 InjectWithInjector(processId, binaries);
+        }
+
+        /// <summary>
+        /// Loads any library into a process: <see cref="SuspendedProcess.InjectLibrary"/>. The same two
+        /// paths as the Interposer DLL takes, after checking the library suits the process, since a
+        /// remote LoadLibraryW of the wrong architecture only reports that it returned NULL.
+        /// </summary>
+        internal static void InjectLibrary(IntPtr hProcess, uint processId, bool is64Bit, string libraryPath)
+        {
+            var architecture = is64Bit ? Architecture.X64 : Architecture.X86;
+            var libraryArchitecture = GetImageArchitecture(libraryPath);
+
+            if (libraryArchitecture != architecture)
+                throw new InjectionException(
+                    $"{Path.GetFileName(libraryPath)} is {Describe(libraryArchitecture)} and PID {processId} is {Describe(architecture)}.");
+
+            var injector = architecture == CurrentArchitecture ? null : ResolveInjectorPath(architecture);
+
+            InjectInto(hProcess, processId, new Binaries(architecture, libraryPath, injector));
         }
 
         private static void InjectWithInjector(uint processId, Binaries binaries)
