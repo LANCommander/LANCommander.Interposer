@@ -60,7 +60,10 @@ namespace LANCommander.Interposer.Relay.Protocol
         Hello = 0x01,
         /// <summary>S→C: u32 clientId, u32 udpToken, u32 address, u32 netmask, u16 udpPort, u32 ipxNetwork.</summary>
         Welcome = 0x02,
-        /// <summary>S→C: u8 <see cref="RejectCode"/>, str message. The connection is then closed.</summary>
+        /// <summary>
+        /// S→C: u8 <see cref="RejectCode"/>, str message. The connection is then closed.
+        /// Sent instead of Welcome, or at any time after it (<see cref="RejectCode.Kicked"/>).
+        /// </summary>
         Reject = 0x03,
         /// <summary>S→C: u32 clientId, u32 address, str name.</summary>
         PeerJoined = 0x04,
@@ -120,6 +123,15 @@ namespace LANCommander.Interposer.Relay.Protocol
         NetworkFull = 3,
         /// <summary>The Hello was malformed.</summary>
         BadRequest = 4,
+        /// <summary>
+        /// Sent to a client that had already joined, when the host removes it. Clients
+        /// treat every Reject as final, so a kicked client does not reconnect.
+        /// </summary>
+        Kicked = 5,
+        /// <summary>Too many clients are already connected from the client's address.</summary>
+        AddressLimit = 6,
+        /// <summary>The server already has as many networks as it allows, and this would be a new one.</summary>
+        ServerFull = 7,
     }
 
     /// <summary>Why a <see cref="FrameType.StreamOpen"/> was refused.</summary>

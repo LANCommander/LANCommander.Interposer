@@ -18,12 +18,19 @@ namespace LANCommander.Interposer.Relay.Internal
         private readonly Channel<byte[]> _urgent;
         private readonly Channel<byte[]> _streams;
         private readonly CancellationTokenSource _cts;
+        private readonly ServerCounters _counters;
+        private byte[]? _finalFrame;
         private long _bytesReceived;
         private long _bytesSent;
+        private long _datagramsDropped;
         private long _lastReceived;
 
+        /// <summary>How long a frame queued by <see cref="CloseWith"/> has to reach the socket.</summary>
+        private static readonly TimeSpan FinalFrameTimeout = TimeSpan.FromSeconds(2);
+
         public RelayClient(uint id, uint token, uint address, string playerName, RelayNetwork network,
-            IPEndPoint remoteEndPoint, object? state, int queueLimit, CancellationToken serverToken)
+            IPEndPoint remoteEndPoint, object? state, int queueLimit, Func<long> bandwidth,
+            ServerCounters counters, CancellationToken serverToken)
         {
             Id             = id;
             Token          = token;
@@ -33,6 +40,8 @@ namespace LANCommander.Interposer.Relay.Internal
             RemoteEndPoint = remoteEndPoint;
             State          = state;
             ConnectedAt    = DateTimeOffset.UtcNow;
+            Bandwidth      = new TokenBucket(bandwidth);
+            _counters      = counters;
 
             var options = new BoundedChannelOptions(queueLimit)
             {
@@ -81,15 +90,38 @@ namespace LANCommander.Interposer.Relay.Internal
         /// <summary>Stream ends this client holds, by the id it knows them by. Guarded by the network's lock.</summary>
         public Dictionary<uint, StreamEnd> Streams { get; } = new();
 
+        /// <summary>The client's own bandwidth limit, on what it sends.</summary>
+        public TokenBucket Bandwidth { get; }
+
+        /// <summary>Why the server closed the client, when it was the server's decision; null otherwise.</summary>
+        public string? CloseReason { get; private set; }
+
         public long BytesReceived => Interlocked.Read(ref _bytesReceived);
         public long BytesSent => Interlocked.Read(ref _bytesSent);
+        public long DatagramsDropped => Interlocked.Read(ref _datagramsDropped);
 
         public TimeSpan Idle => TimeSpan.FromMilliseconds(Environment.TickCount64 - Interlocked.Read(ref _lastReceived));
 
         public void Touch() => Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
 
-        public void CountReceived(int bytes) => Interlocked.Add(ref _bytesReceived, bytes);
-        public void CountSent(int bytes) => Interlocked.Add(ref _bytesSent, bytes);
+        public void CountReceived(int bytes)
+        {
+            Interlocked.Add(ref _bytesReceived, bytes);
+            _counters.Received(bytes);
+        }
+
+        public void CountSent(int bytes)
+        {
+            Interlocked.Add(ref _bytesSent, bytes);
+            _counters.Sent(bytes);
+        }
+
+        /// <summary>A datagram from this client was dropped by a bandwidth limit.</summary>
+        public void CountDropped()
+        {
+            Interlocked.Increment(ref _datagramsDropped);
+            _counters.DroppedByLimit();
+        }
 
         /// <summary>Queue a frame, dropping it when the queue is full. For datagrams.</summary>
         public bool TrySend(byte[] frame) => QueueFor(frame).Writer.TryWrite(frame);
@@ -116,6 +148,8 @@ namespace LANCommander.Interposer.Relay.Internal
         /// <summary>Drain the queues onto the socket until the client is closed.</summary>
         public async Task RunWriterAsync(NetworkStream stream)
         {
+            var lingering = false;
+
             try
             {
                 var urgent  = _urgent.Reader;
@@ -123,6 +157,23 @@ namespace LANCommander.Interposer.Relay.Internal
 
                 for (;;)
                 {
+                    // Closing with a last word: it goes ahead of anything still queued,
+                    // and nothing is sent after it.
+                    if (Volatile.Read(ref _finalFrame) is { } final)
+                    {
+                        await stream.WriteAsync(final, Closing).ConfigureAwait(false);
+                        CountSent(final.Length);
+
+                        // Half-close and leave the socket to the client, which hangs up
+                        // when it reads the frame; the reader sees that and closes us.
+                        // Closing it here, with the client's own frames still unread,
+                        // would reset the connection and could lose the frame on the
+                        // way. CloseWith's timer bounds the wait.
+                        stream.Socket.Shutdown(SocketShutdown.Send);
+                        lingering = true;
+                        return;
+                    }
+
                     // Every urgent frame, then one stream frame, then look again:
                     // an urgent frame waits behind at most one stream frame.
                     if (urgent.TryRead(out var frame) || streams.TryRead(out frame))
@@ -145,11 +196,33 @@ namespace LANCommander.Interposer.Relay.Internal
             }
             catch (OperationCanceledException) { }
             catch (IOException) { }
+            catch (SocketException) { }
             catch (ObjectDisposedException) { }
             finally
             {
-                Close();
+                if (!lingering)
+                    Close();
             }
+        }
+
+        /// <summary>
+        /// Send <paramref name="frame"/> as the last thing the client hears, then close.
+        /// The writer finishes whatever frame it is in the middle of first; if the frame
+        /// cannot be written within a couple of seconds the client is closed anyway.
+        /// </summary>
+        public void CloseWith(byte[] frame, string reason)
+        {
+            if (Interlocked.CompareExchange(ref _finalFrame, frame, null) != null)
+                return;
+
+            CloseReason = reason;
+
+            // Completing the queues wakes a writer that is waiting for a frame.
+            _urgent.Writer.TryComplete();
+            _streams.Writer.TryComplete();
+
+            try { _cts.CancelAfter(FinalFrameTimeout); }
+            catch (ObjectDisposedException) { }
         }
 
         public void Close()
@@ -173,6 +246,8 @@ namespace LANCommander.Interposer.Relay.Internal
             ConnectedAt    = ConnectedAt,
             BytesReceived  = BytesReceived,
             BytesSent      = BytesSent,
+            DatagramsDropped  = DatagramsDropped,
+            MaxBytesPerSecond = Bandwidth.Rate,
             StreamsOpen    = Network.StreamCount(this),
             State          = State,
         };

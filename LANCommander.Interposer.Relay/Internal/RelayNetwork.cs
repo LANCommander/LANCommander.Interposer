@@ -18,8 +18,8 @@ namespace LANCommander.Interposer.Relay.Internal
         private readonly List<RelayClient> _members = new();
         private readonly uint _subnet;
         private readonly uint _mask;
-        private readonly int _maxMembers;
-        private readonly int _maxStreams;
+        private readonly RelayContext _context;
+        private readonly TokenBucket _bandwidth;
         private readonly Action<RelayClient, byte[]>? _sendUdpDatagram;
         private readonly bool _allowDirect;
         private readonly Dictionary<(uint, uint), uint> _pairKeys = new();
@@ -27,19 +27,25 @@ namespace LANCommander.Interposer.Relay.Internal
         private uint _nextStreamId;
         private bool _retired;
 
-        public RelayNetwork(string name, uint subnet, uint mask, int maxMembers, int maxStreams,
+        public RelayNetwork(string name, uint subnet, uint mask, RelayContext context,
             Action<RelayClient, byte[]>? sendUdpDatagram, bool allowDirect = false)
         {
             Name             = name;
             _subnet          = subnet;
             _mask            = mask;
-            _maxMembers      = maxMembers;
-            _maxStreams      = maxStreams;
+            _context         = context;
+            _bandwidth       = new TokenBucket(() => context.Options.MaxBytesPerSecondPerNetwork);
             _sendUdpDatagram = sendUdpDatagram;
             _allowDirect     = allowDirect;
         }
 
         public string Name { get; }
+
+        // Read on every use, so a host that changes the option changes every network.
+        private int MaxMembers => _context.Options.MaxClientsPerNetwork;
+
+        private bool AtStreamLimit(RelayClient client)
+            => _context.Options.MaxStreamsPerClient > 0 && client.Streams.Count >= _context.Options.MaxStreamsPerClient;
 
         public enum JoinStatus { Joined, Full, Retired }
 
@@ -58,7 +64,7 @@ namespace LANCommander.Interposer.Relay.Internal
                 if (_retired)
                     return JoinStatus.Retired;
 
-                if (_members.Count >= _maxMembers)
+                if (MaxMembers > 0 && _members.Count >= MaxMembers)
                     return JoinStatus.Full;
 
                 var address = IsAssignable(requested) && !_byAddress.ContainsKey(requested)
@@ -173,16 +179,63 @@ namespace LANCommander.Interposer.Relay.Internal
                     return;
             }
 
+            // Charged per delivery, so a broadcast costs what it costs the server to
+            // send, and one that runs out part-way still reaches some members, as a
+            // lossy LAN would deliver it.
+            var cost = outgoing.Length + RelayProtocol.UdpHeaderSize;
+
             foreach (var target in targets)
-                Deliver(target, outgoing);
+            {
+                if (TryCharge(sender, cost))
+                    Deliver(target, outgoing);
+                else
+                    sender.CountDropped();
+            }
         }
 
         private void Deliver(RelayClient target, byte[] body)
         {
             if (_sendUdpDatagram != null && target.UdpVerified && target.UdpEndPoint != null)
                 _sendUdpDatagram(target, body);
-            else
-                target.TrySend(PacketWriter.Frame(FrameType.Datagram, body));
+            else if (!target.TrySend(PacketWriter.Frame(FrameType.Datagram, body)))
+                _context.Counters.DroppedQueueFull();
+        }
+
+        // ---- bandwidth -------------------------------------------------------------
+
+        /// <summary>Take a datagram's cost from every limit it falls under, or from none.</summary>
+        private bool TryCharge(RelayClient sender, int bytes)
+        {
+            if (!sender.Bandwidth.TryTake(bytes))
+                return false;
+
+            if (!_bandwidth.TryTake(bytes))
+            {
+                sender.Bandwidth.Refund(bytes);
+                return false;
+            }
+
+            if (!_context.ServerBandwidth.TryTake(bytes))
+            {
+                _bandwidth.Refund(bytes);
+                sender.Bandwidth.Refund(bytes);
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Charge stream data to every limit, and return how long to hold it back for
+        /// them all to be back in credit.
+        /// </summary>
+        private TimeSpan ChargeStream(RelayClient sender, int bytes)
+        {
+            var a = sender.Bandwidth.Consume(bytes);
+            var b = _bandwidth.Consume(bytes);
+            var c = _context.ServerBandwidth.Consume(bytes);
+
+            return a > b ? (a > c ? a : c) : (b > c ? b : c);
         }
 
         // ---- direct paths ----------------------------------------------------------
@@ -287,11 +340,11 @@ namespace LANCommander.Interposer.Relay.Internal
             {
                 if (sender.Streams.ContainsKey(id))
                     reject = StreamRejectReason.Refused;
-                else if (sender.Streams.Count >= _maxStreams)
+                else if (AtStreamLimit(sender))
                     reject = StreamRejectReason.Limit;
                 else if (!_byAddress.TryGetValue(destination, out target) || target == sender)
                     reject = StreamRejectReason.NoSuchPeer;
-                else if (target.Streams.Count >= _maxStreams)
+                else if (AtStreamLimit(target))
                     reject = StreamRejectReason.Limit;
                 else
                 {
@@ -357,6 +410,25 @@ namespace LANCommander.Interposer.Relay.Internal
 
             var frame = PacketWriter.Frame(type, body.Span);
             BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(3), otherId);
+
+            // Over a bandwidth limit, stream data waits rather than being dropped.
+            // This holds up the sender's whole connection, as a full queue on the
+            // other side already does, so TCP's own flow control slows the game down.
+            if (type == FrameType.StreamData)
+            {
+                var delay = ChargeStream(sender, frame.Length);
+                if (delay > TimeSpan.Zero)
+                {
+                    try
+                    {
+                        await Task.Delay(delay, sender.Closing).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                }
+            }
 
             // Waits for room in the other side's queue: backpressure for a fast sender.
             await other.SendAsync(frame).ConfigureAwait(false);

@@ -45,6 +45,13 @@ namespace LANCommander.Interposer.Relay
         /// <summary>Anything the host wants to carry on <see cref="RelayClientInfo.State"/>.</summary>
         public object? State { get; init; }
 
+        /// <summary>
+        /// This client's bandwidth limit in bytes per second, in place of
+        /// <see cref="RelayServerOptions.MaxBytesPerSecondPerClient"/>; 0 lifts it for
+        /// this client. Null uses the server's. Network and server limits still apply.
+        /// </summary>
+        public long? MaxBytesPerSecond { get; init; }
+
         /// <summary>Let the client in.</summary>
         public static RelayAuthenticationResult Allow(string? network = null, string? playerName = null, object? state = null)
             => new() { Allowed = true, Network = network, PlayerName = playerName, State = state };

@@ -35,6 +35,15 @@ namespace LANCommander.Interposer.Relay
         /// <summary>Bytes sent to the client, TCP and UDP.</summary>
         public long BytesSent { get; init; }
 
+        /// <summary>
+        /// Datagrams from the client that were dropped because it, its network or the
+        /// server was over a bandwidth limit.
+        /// </summary>
+        public long DatagramsDropped { get; init; }
+
+        /// <summary>The client's own bandwidth limit in bytes per second as it stands now; 0 when unlimited.</summary>
+        public long MaxBytesPerSecond { get; init; }
+
         /// <summary>Tunnelled TCP streams the client has open.</summary>
         public int StreamsOpen { get; init; }
 

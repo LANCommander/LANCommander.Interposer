@@ -40,10 +40,20 @@ namespace LANCommander.Interposer.Relay
         private readonly uint _subnet;
         private readonly uint _mask;
 
+        private readonly RelayContext _context;
+        private readonly HandshakeGate _gate = new();
+
+        // Joining and leaving -- membership of _networks and _clients, and
+        // _clientsPerAddress -- happen under _joinLock, so the admission limits are
+        // checked against counts nobody else can change before the join lands. Taken
+        // before any network's own lock, never after.
+        private readonly object _joinLock = new();
+        private readonly Dictionary<IPAddress, int> _clientsPerAddress = new();
         private readonly ConcurrentDictionary<string, RelayNetwork> _networks = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<uint, RelayClient> _clients = new();
         private readonly ConcurrentDictionary<Task, byte> _connections = new();
 
+        private DateTimeOffset? _startedAt;
         private TcpListener? _listener;
         private Socket? _udp;
         private CancellationTokenSource? _cts;
@@ -61,6 +71,7 @@ namespace LANCommander.Interposer.Relay
             _options       = options ?? throw new ArgumentNullException(nameof(options));
             _authenticator = authenticator ?? new AllowAllRelayAuthenticator();
             _logger        = (ILogger?)logger ?? NullLogger.Instance;
+            _context       = new RelayContext(options);
 
             (_subnet, _mask) = Addressing.ParseCidr(options.VirtualSubnet);
         }
@@ -115,6 +126,7 @@ namespace LANCommander.Interposer.Relay
 
             _acceptLoop = Task.Run(() => RunAcceptAsync(_cts.Token));
             _sweeper    = Task.Run(() => RunSweeperAsync(_cts.Token));
+            _startedAt  = DateTimeOffset.UtcNow;
 
             _logger.LogInformation("Relay listening on TCP {Tcp}, UDP {Udp}, subnet {Subnet}",
                 TcpEndPoint, UdpEndPoint?.ToString() ?? "disabled", _options.VirtualSubnet);
@@ -166,13 +178,42 @@ namespace LANCommander.Interposer.Relay
         public IReadOnlyList<RelayClientInfo> GetClients()
             => _clients.Values.Select(c => c.Snapshot()).ToArray();
 
-        /// <summary>Drop a client. Returns false when no such client is connected.</summary>
+        /// <summary>Counters for the whole server, including clients that have left.</summary>
+        public RelayServerStatistics GetStatistics()
+            => _context.Counters.Snapshot(_startedAt, _clients.Count, _networks.Count, _gate.Pending);
+
+        /// <summary>
+        /// Drop a client's connection. Its game treats that as a lost connection and
+        /// reconnects within seconds; use <see cref="Kick"/> to keep it out. Returns
+        /// false when no such client is connected.
+        /// </summary>
         public bool Disconnect(uint clientId)
         {
             if (!_clients.TryGetValue(clientId, out var client))
                 return false;
 
             client.Close();
+            return true;
+        }
+
+        /// <summary>
+        /// Remove a client for good: it is sent a Reject with
+        /// <see cref="RejectCode.Kicked"/> and <paramref name="message"/>, which its game
+        /// logs, and does not reconnect until the game is restarted. Whether it may
+        /// join again then is up to the authenticator. Returns false when no such
+        /// client is connected.
+        /// </summary>
+        public bool Kick(uint clientId, string? message = null)
+        {
+            if (!_clients.TryGetValue(clientId, out var client))
+                return false;
+
+            var text = string.IsNullOrWhiteSpace(message) ? "removed from the relay by its host" : message.Trim();
+            if (text.Length > 512)
+                text = text[..512];
+
+            client.CloseWith(RejectFrame(RejectCode.Kicked, text), "kicked: " + text);
+            _context.Counters.Kicked();
             return true;
         }
 
@@ -196,13 +237,45 @@ namespace LANCommander.Interposer.Relay
                     continue;
                 }
 
-                var task = Task.Run(() => HandleConnectionAsync(tcp, ct));
+                IPEndPoint remote;
+
+                try
+                {
+                    remote = (IPEndPoint)tcp.Client.RemoteEndPoint!;
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                {
+                    tcp.Dispose();
+                    continue;
+                }
+
+                var address = Normalize(remote.Address);
+
+                switch (_gate.TryBegin(address, _options))
+                {
+                case HandshakeGate.Verdict.Throttled:
+                    _context.Counters.ConnectionThrottled();
+                    _logger.LogDebug("Throttled a connection from {Remote}: too many attempts", remote);
+                    tcp.Dispose();
+                    continue;
+
+                case HandshakeGate.Verdict.TooManyPending:
+                    _context.Counters.ConnectionRefused();
+                    _logger.LogDebug("Refused a connection from {Remote}: too many handshakes pending", remote);
+                    tcp.Dispose();
+                    continue;
+                }
+
+                var task = Task.Run(() => HandleConnectionAsync(tcp, remote, address, ct));
                 _connections.TryAdd(task, 0);
                 _ = task.ContinueWith(t => _connections.TryRemove(t, out _), TaskScheduler.Default);
             }
         }
 
-        private async Task HandleConnectionAsync(TcpClient tcp, CancellationToken ct)
+        private static IPAddress Normalize(IPAddress address)
+            => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+        private async Task HandleConnectionAsync(TcpClient tcp, IPEndPoint remote, IPAddress address, CancellationToken ct)
         {
             RelayClient? client = null;
             var reason = "disconnected";
@@ -211,12 +284,31 @@ namespace LANCommander.Interposer.Relay
             {
                 tcp.NoDelay = true;
                 var stream = tcp.GetStream();
-                var remote = (IPEndPoint)tcp.Client.RemoteEndPoint!;
 
-                using (var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                try
                 {
+                    using var handshake = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     handshake.CancelAfter(_options.HandshakeTimeout);
-                    client = await HandshakeAsync(stream, remote, handshake.Token).ConfigureAwait(false);
+
+                    try
+                    {
+                        client = await HandshakeAsync(stream, remote, address, handshake.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        _context.Counters.HandshakeTimedOut();
+                        _logger.LogDebug("{Remote} sent no Hello in time", remote);
+                        return;
+                    }
+                    catch (Exception ex) when (ex is IOException or SocketException)
+                    {
+                        _context.Counters.HandshakeAbandoned();
+                        return;
+                    }
+                }
+                finally
+                {
+                    _gate.End(address);
                 }
 
                 if (client == null)
@@ -236,6 +328,9 @@ namespace LANCommander.Interposer.Relay
                     client.Touch();
                     client.CountReceived(frame.Value.Body.Length + 3);
 
+                    if (client.CloseReason != null)
+                        continue;
+
                     if (!await DispatchAsync(client, frame.Value.Type, frame.Value.Body).ConfigureAwait(false))
                     {
                         reason = "left";
@@ -243,7 +338,9 @@ namespace LANCommander.Interposer.Relay
                     }
                 }
 
-                if (client.Idle > _options.ClientTimeout)
+                if (client.CloseReason != null)
+                    reason = client.CloseReason;
+                else if (client.Idle > _options.ClientTimeout)
                     reason = "timed out";
 
                 client.Close();
@@ -263,10 +360,23 @@ namespace LANCommander.Interposer.Relay
                 if (client != null)
                 {
                     client.Close();
-                    _clients.TryRemove(client.Id, out _);
 
-                    if (client.Network.Leave(client))
-                        _networks.TryRemove(new KeyValuePair<string, RelayNetwork>(client.Network.Name, client.Network));
+                    if (client.CloseReason != null)
+                        reason = client.CloseReason;
+
+                    lock (_joinLock)
+                    {
+                        _clients.TryRemove(client.Id, out _);
+
+                        if (client.Network.Leave(client))
+                            _networks.TryRemove(new KeyValuePair<string, RelayNetwork>(client.Network.Name, client.Network));
+
+                        if (_clientsPerAddress.TryGetValue(address, out var count))
+                        {
+                            if (count <= 1) _clientsPerAddress.Remove(address);
+                            else            _clientsPerAddress[address] = count - 1;
+                        }
+                    }
 
                     _logger.LogInformation("{Player} ({Address}) left network {Network}: {Reason}",
                         client.PlayerName, Addressing.ToIPAddress(client.Address), client.Network.Name, reason);
@@ -278,11 +388,15 @@ namespace LANCommander.Interposer.Relay
             }
         }
 
-        private async Task<RelayClient?> HandshakeAsync(NetworkStream stream, IPEndPoint remote, CancellationToken ct)
+        private async Task<RelayClient?> HandshakeAsync(NetworkStream stream, IPEndPoint remote, IPAddress address,
+            CancellationToken ct)
         {
             var hello = await ReadFrameAsync(stream, ct).ConfigureAwait(false);
             if (hello == null || hello.Value.Type != FrameType.Hello)
+            {
+                _context.Counters.HandshakeAbandoned();
                 return null;
+            }
 
             byte version;
             string network, ticket, player;
@@ -300,7 +414,7 @@ namespace LANCommander.Interposer.Relay
 
                 if (!reader.Ok)
                 {
-                    await RejectAsync(stream, RejectCode.BadRequest, "malformed Hello", ct).ConfigureAwait(false);
+                    await RefuseAsync(stream, RejectCode.BadRequest, "malformed Hello", ct).ConfigureAwait(false);
                     return null;
                 }
 
@@ -319,7 +433,7 @@ namespace LANCommander.Interposer.Relay
 
             if (version != RelayProtocol.Version)
             {
-                await RejectAsync(stream, RejectCode.Protocol,
+                await RefuseAsync(stream, RejectCode.Protocol,
                     $"protocol version {version} is not supported; this server speaks {RelayProtocol.Version}", ct)
                     .ConfigureAwait(false);
                 return null;
@@ -332,7 +446,7 @@ namespace LANCommander.Interposer.Relay
             if (!auth.Allowed)
             {
                 _logger.LogInformation("Refused {Remote} for network {Network}: {Message}", remote, network, auth.Message);
-                await RejectAsync(stream, RejectCode.Unauthorized, auth.Message ?? "unauthorized", ct).ConfigureAwait(false);
+                await RefuseAsync(stream, RejectCode.Unauthorized, auth.Message ?? "unauthorized", ct).ConfigureAwait(false);
                 return null;
             }
 
@@ -347,48 +461,91 @@ namespace LANCommander.Interposer.Relay
             if (playerName.Length == 0)
                 playerName = $"Player {id}";
 
-            RelayClient? client;
+            Func<long> bandwidth = auth.MaxBytesPerSecond is { } own
+                ? () => own
+                : () => _options.MaxBytesPerSecondPerClient;
 
-            for (;;)
+            var (client, refusal, message) = Join(networkName, requested, address, net =>
+                vip => new RelayClient(id, token, vip, playerName, net, remote, auth.State,
+                    _options.SendQueueLimit, bandwidth, _context.Counters, _cts!.Token)
+                {
+                    DirectCapable  = direct,
+                    LocalCandidate = localCandidate,
+                });
+
+            if (client == null)
             {
-                var net = _networks.GetOrAdd(networkName, name => new RelayNetwork(name, _subnet, _mask,
-                    _options.MaxClientsPerNetwork, _options.MaxStreamsPerClient, _udp != null ? SendUdpDatagram : null,
-                    allowDirect: _options.AllowDirect && _udp != null));
-
-                var status = net.Join(requested,
-                    address => new RelayClient(id, token, address, playerName, net, remote, auth.State,
-                        _options.SendQueueLimit, _cts!.Token)
-                    {
-                        DirectCapable  = direct,
-                        LocalCandidate = localCandidate,
-                    },
-                    Welcome,
-                    out client);
-
-                if (status == RelayNetwork.JoinStatus.Retired)
-                {
-                    // Emptied and removed while we were looking it up; make a new one.
-                    _networks.TryRemove(new KeyValuePair<string, RelayNetwork>(networkName, net));
-                    continue;
-                }
-
-                if (status == RelayNetwork.JoinStatus.Full)
-                {
-                    await RejectAsync(stream, RejectCode.NetworkFull, $"network '{networkName}' is full", ct)
-                        .ConfigureAwait(false);
-                    return null;
-                }
-
-                break;
+                _logger.LogInformation("Refused {Remote} for network {Network}: {Message}", remote, networkName, message);
+                await RefuseAsync(stream, refusal, message, ct).ConfigureAwait(false);
+                return null;
             }
-
-            _clients[client!.Id] = client;
 
             _logger.LogInformation("{Player} ({Address}) joined network {Network} from {Remote}",
                 client.PlayerName, Addressing.ToIPAddress(client.Address), networkName, remote);
 
             return client;
         }
+
+        /// <summary>
+        /// Check the server-wide admission limits and join the network, as one step:
+        /// nothing that changes the counts the limits read can happen in between, so
+        /// any number of Hellos arriving at once cannot overshoot them.
+        /// </summary>
+        private (RelayClient? Client, RejectCode Refusal, string Message) Join(string networkName, uint requested,
+            IPAddress address, Func<RelayNetwork, Func<uint, RelayClient>> create)
+        {
+            lock (_joinLock)
+            {
+                var perAddress = _options.MaxClientsPerAddress;
+                _clientsPerAddress.TryGetValue(address, out var fromAddress);
+
+                if (perAddress > 0 && fromAddress >= perAddress)
+                    return (null, RejectCode.AddressLimit,
+                        $"too many players are connected from {address} (the limit is {perAddress})");
+
+                var created = false;
+
+                if (!_networks.TryGetValue(networkName, out var net))
+                {
+                    var maxNetworks = _options.MaxNetworks;
+                    if (maxNetworks > 0 && _networks.Count >= maxNetworks)
+                        return (null, RejectCode.ServerFull,
+                            $"the relay server cannot host another network (the limit is {maxNetworks})");
+
+                    net = NewNetwork(networkName);
+                    _networks[networkName] = net;
+                    created = true;
+                }
+
+                var status = net.Join(requested, create(net), Welcome, out var client);
+
+                if (status == RelayNetwork.JoinStatus.Retired)
+                {
+                    net = NewNetwork(networkName);
+                    _networks[networkName] = net;
+                    created = true;
+                    status = net.Join(requested, create(net), Welcome, out client);
+                }
+
+                if (status != RelayNetwork.JoinStatus.Joined)
+                {
+                    if (created)
+                        _networks.TryRemove(new KeyValuePair<string, RelayNetwork>(networkName, net));
+
+                    return (null, RejectCode.NetworkFull, $"network '{networkName}' is full");
+                }
+
+                _clients[client!.Id] = client;
+                _clientsPerAddress[address] = fromAddress + 1;
+                _context.Counters.Joined(_clients.Count);
+
+                return (client, default, string.Empty);
+            }
+        }
+
+        private RelayNetwork NewNetwork(string name)
+            => new(name, _subnet, _mask, _context, _udp != null ? SendUdpDatagram : null,
+                allowDirect: _options.AllowDirect && _udp != null);
 
         private byte[] Welcome(RelayClient client)
             => new PacketWriter(24)
@@ -400,12 +557,17 @@ namespace LANCommander.Interposer.Relay
                 .U32(_options.IpxNetwork)
                 .ToFrame(FrameType.Welcome);
 
-        private static async Task RejectAsync(NetworkStream stream, RejectCode code, string message, CancellationToken ct)
+        private static byte[] RejectFrame(RejectCode code, string message)
+            => new PacketWriter(message.Length + 8).U8((byte)code).Str(message).ToFrame(FrameType.Reject);
+
+        /// <summary>Refuse a Hello: count it and send the Reject. The caller closes the connection.</summary>
+        private async Task RefuseAsync(NetworkStream stream, RejectCode code, string message, CancellationToken ct)
         {
+            _context.Counters.Refused(code);
+
             try
             {
-                var frame = new PacketWriter(message.Length + 8).U8((byte)code).Str(message).ToFrame(FrameType.Reject);
-                await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+                await stream.WriteAsync(RejectFrame(code, message), ct).ConfigureAwait(false);
             }
             catch (IOException) { }
             catch (OperationCanceledException) { }
@@ -544,7 +706,7 @@ namespace LANCommander.Interposer.Relay
             var token    = BinaryPrimitives.ReadUInt32BigEndian(packet[4..]);
             var type     = (FrameType)packet[8];
 
-            if (!_clients.TryGetValue(clientId, out var client) || client.Token != token)
+            if (!_clients.TryGetValue(clientId, out var client) || client.Token != token || client.CloseReason != null)
                 return;
 
             client.Touch();
@@ -604,6 +766,8 @@ namespace LANCommander.Interposer.Relay
                     foreach (var client in _clients.Values)
                         if (client.Idle > _options.ClientTimeout)
                             client.Close();
+
+                    _gate.Sweep(_options);
                 }
             }
             catch (OperationCanceledException) { }

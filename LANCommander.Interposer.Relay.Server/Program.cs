@@ -25,6 +25,14 @@ for (var i = 0; i < args.Length; i++)
     case "--bind":       options.BindAddress = IPAddress.Parse(Next()); break;
     case "--subnet":     options.VirtualSubnet = Next(); break;
     case "--max-clients":options.MaxClientsPerNetwork = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--max-networks":       options.MaxNetworks = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--max-per-address":    options.MaxClientsPerAddress = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--client-rate":        options.MaxBytesPerSecondPerClient = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--network-rate":       options.MaxBytesPerSecondPerNetwork = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--server-rate":        options.MaxBytesPerSecond = long.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--max-pending":        options.MaxPendingHandshakes = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--max-pending-per-address": options.MaxPendingHandshakesPerAddress = int.Parse(Next(), CultureInfo.InvariantCulture); break;
+    case "--hello-rate":         options.MaxHelloAttemptsPerAddress = int.Parse(Next(), CultureInfo.InvariantCulture); break;
     case "--secret":     secret = Next(); break;
     case "--status":     statusInterval = TimeSpan.FromSeconds(int.Parse(Next(), CultureInfo.InvariantCulture)); break;
     case "--verbose":    verbose = true; break;
@@ -41,6 +49,14 @@ for (var i = 0; i < args.Length; i++)
               --bind <address>   address to listen on (default 0.0.0.0)
               --subnet <cidr>    virtual subnet handed out (default 10.13.37.0/24)
               --max-clients <n>  members per network (default 64)
+              --max-networks <n>       networks with members at once (default 0 = no limit)
+              --max-per-address <n>    clients connected from one address (default 0)
+              --client-rate <B/s>      bytes per second one client may send through the server (default 0)
+              --network-rate <B/s>     the same for a whole network (default 0)
+              --server-rate <B/s>      the same for the whole server (default 0)
+              --max-pending <n>        connections still in their handshake (default 256)
+              --max-pending-per-address <n>   the same, per address (default 32)
+              --hello-rate <n>         connections one address may open per minute (default 0)
               --secret <text>    require NetworkRelay.Ticket to equal this
               --status <s>       seconds between status lines (default 30; 0 = never)
               --verbose          debug logging
@@ -91,8 +107,14 @@ try
             foreach (var c in network.Clients)
                 Console.WriteLine($"    #{c.ClientId} {c.VirtualAddress,-15} {c.PlayerName,-20} " +
                                   $"{(c.UdpActive ? "udp" : "tcp")}  in {c.BytesReceived} B  out {c.BytesSent} B  " +
-                                  $"streams {c.StreamsOpen}");
+                                  $"dropped {c.DatagramsDropped}  streams {c.StreamsOpen}");
         }
+
+        var s = server.GetStatistics();
+        Console.WriteLine($"sessions {s.Sessions}  peak {s.PeakClients}  in {s.BytesReceived} B  out {s.BytesSent} B  " +
+                          $"dropped {s.DatagramsDroppedByLimit}/{s.DatagramsDroppedQueueFull}  " +
+                          $"refused {s.Refusals.Values.Sum()}+{s.ConnectionsRefused}+{s.ConnectionsThrottled}  " +
+                          $"timeouts {s.HandshakeTimeouts}");
     }
 }
 catch (OperationCanceledException) { }

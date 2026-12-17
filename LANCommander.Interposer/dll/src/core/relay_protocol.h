@@ -112,6 +112,9 @@ namespace relay
         RejectUnauthorized = 2,
         RejectNetworkFull  = 3,
         RejectBadRequest   = 4,
+        RejectKicked       = 5, // sent after Welcome, when the host removes the client
+        RejectAddressLimit = 6,
+        RejectServerFull   = 7, // the server allows no more networks
     };
 
     enum StreamRejectReason : uint8_t

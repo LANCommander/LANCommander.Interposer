@@ -180,9 +180,28 @@ await relay.StartAsync();
 | `IpxNetwork` | `1` | The IPX network number emulated IPX sockets report. |
 | `MaxClientsPerNetwork` | `64` | Members per network. |
 | `MaxStreamsPerClient` | `256` | Tunnelled TCP connections per client. |
+| `MaxClientsPerAddress` | `0` | Clients connected from one public address, across every network. |
+| `MaxNetworks` | `0` | Networks with members at once. |
+| `MaxBytesPerSecondPerClient` | `0` | Bytes per second one client may send through the server. |
+| `MaxBytesPerSecondPerNetwork` | `0` | The same for all the members of one network together. |
+| `MaxBytesPerSecond` | `0` | The same for the whole server. |
+| `MaxPendingHandshakes` | `256` | Connections accepted that have not finished their handshake. |
+| `MaxPendingHandshakesPerAddress` | `32` | The same, from one address. |
+| `MaxHelloAttemptsPerAddress` | `0` | Connections one address may open per `HelloAttemptWindow` (default one minute). |
+| `HandshakeTimeout` | 10 s | How long a new connection has to send its Hello. |
 | `ClientTimeout` | 45 s | A client silent for this long is dropped. Clients ping every 10 s. |
 
-`GetNetworks()`, `GetClients()` and `Disconnect(clientId)` give a host an admin view.
+For every limit, `0` means none. A running server reads its limits from the options object each time it applies them, so a host changes one by setting the property, and nobody is disconnected. Only the ports, `BindAddress`, `DisableUdp`, `VirtualSubnet` and `AllowDirect` need a restart (`AllowDirect` applies to networks created after the change).
+
+`GetNetworks()`, `GetClients()` and `GetStatistics()` give a host an admin view. `Disconnect(clientId)` drops a connection, and the game reconnects within seconds. `Kick(clientId, message)` sends a Reject (code 5) with the message, which the game logs, and the game does not reconnect until it is restarted. Keeping it out after that is the authenticator's job. `GetStatistics()` counts sessions, peak clients, bytes in and out, dropped datagrams, Hellos refused (by Reject code), and connections turned away before or during the handshake, for the life of the `RelayServer` object.
+
+### Limits for a public server
+
+A server open to the internet should set all three kinds of limit:
+
+- **At accept.** `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` and `MaxHelloAttemptsPerAddress` close a connection before anything is read from it. Without them, anyone can hold idle sockets open for `HandshakeTimeout` each. The connection is closed without a Reject, so a real client retries after its own back-off.
+- **At join.** `MaxClientsPerAddress` and `MaxNetworks` are checked together with the join, under one lock, so Hellos arriving at once cannot overshoot them. An authenticator checking the same thing against `GetNetworks()` can be overshot. A client refused here gets a Reject (6 address limit, 7 server full) and does not retry. Players sharing a NAT share an address. A player whose old connection the server has not yet timed out still counts against `MaxClientsPerAddress`.
+- **On traffic.** The three `MaxBytesPerSecond…` limits count datagrams and tunnelled stream data, with relay headers, and a broadcast counts once for every member it reaches. Over a limit, datagrams are dropped, which games already tolerate from UDP, and counted in `RelayClientInfo.DatagramsDropped`. Stream data is held back instead, which slows the sender's whole connection through TCP flow control. A limit allows a burst of one second's worth, and never less than 64 KiB. An authenticator can give one client its own limit with `RelayAuthenticationResult.MaxBytesPerSecond` (`0` lifts it); the network and server limits still apply. Traffic on a [direct path](#direct-paths) never reaches the server and is not limited.
 
 Datagrams arriving over UDP, which is most of a game's traffic, are received and forwarded on a thread of the server's own, with blocking socket calls, not on the .NET thread pool. A host that starves or floods the pool slows logins and TCP-carried traffic but not UDP game traffic. Keep `IRelayAuthenticator` and the `ClientJoined`/`ClientLeft` handlers quick all the same: they run on the connection's task.
 
@@ -250,7 +269,7 @@ For anyone implementing a client or server of their own. Version 1; every intege
 |---|---|---|---|
 | `0x01` | Hello | C→S | `u8 version`, `str network`, `str ticket`, `str player`, `u32 requestedAddress`, then optionally `u8 flags` (`0x01` = direct paths), `u32 localAddress`, `u16 localUdpPort` |
 | `0x02` | Welcome | S→C | `u32 clientId`, `u32 udpToken`, `u32 address`, `u32 netmask`, `u16 udpPort` (0 = no UDP), `u32 ipxNetwork` |
-| `0x03` | Reject | S→C | `u8 code` (1 protocol, 2 unauthorized, 3 network full, 4 bad request), `str message` |
+| `0x03` | Reject | S→C | `u8 code` (1 protocol, 2 unauthorized, 3 network full, 4 bad request, 5 kicked, 6 address limit, 7 server full), `str message`. Sent instead of Welcome, or at any time after it for a kick. A client treats any code as final. |
 | `0x04` | PeerJoined | S→C | `u32 clientId`, `u32 address`, `str name` |
 | `0x05` | PeerLeft | S→C | `u32 clientId` |
 | `0x06` / `0x07` | Ping / Pong | both | `u32 nonce` |
