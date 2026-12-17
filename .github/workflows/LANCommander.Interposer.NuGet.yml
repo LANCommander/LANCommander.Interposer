@@ -200,9 +200,19 @@ jobs:
       - name: Pack
         run: dotnet pack LANCommander.Interposer.NET/LANCommander.Interposer.NET.csproj -c Release --no-build -p:Version=${{ steps.version.outputs.version }} -o nupkg
 
+      # Trusted publishing: exchanges this job's OIDC token for a short-lived (1 hour) API key.
+      # Needs a nuget.org trusted publishing policy for this repo and workflow file
+      # (LANCommander.Interposer.NuGet.yml, environment "release"), and NUGET_USER set to the
+      # nuget.org profile name (not the email address) that owns the policy.
+      - name: NuGet login (OIDC)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
       - name: Push to NuGet.org
         shell: pwsh
-        run: dotnet nuget push "nupkg\LANCommander.Interposer.${{ steps.version.outputs.version }}.nupkg" --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push "nupkg\LANCommander.Interposer.${{ steps.version.outputs.version }}.nupkg" --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       # - name: Push to GitHub Packages
       #   shell: pwsh
